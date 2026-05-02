@@ -17,7 +17,7 @@ For Rev2 Boards (AMICA)
 
 ### Installation and Node.js code
 
-Please follow the steps at http://www.foobarflies.io/a-simple-connected-object-with-nodemcu-and-mqtt/, you'll be up and running in a few minutes.
+Please follow the steps at https://tchap.me/blog/a-simple-connected-object-with-nodemcu-and-mqtt/, you'll be up and running in a few minutes.
 
 ### Notes
 
