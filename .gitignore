@@ -1,42 +1,13 @@
-# Compiled Lua sources
-luac.out
+# Credentials for the firmware build
+esphome/secrets.yaml
 
-# luarocks build files
-*.src.rock
-*.zip
-*.tar.gz
+# ESPHome build cache
+esphome/.esphome/
 
-# Object files
-*.o
-*.os
-*.ko
-*.obj
-*.elf
+# Files read back from the original firmware (contain Wi-Fi and MQTT credentials)
+board-backup/
 
-# Precompiled Headers
-*.gch
-*.pch
+# Local Home Assistant test instance
+hass-test/
 
-# Libraries
-*.lib
-*.a
-*.la
-*.lo
-*.def
-*.exp
-
-# Shared objects (inc. Windows DLLs)
-*.dll
-*.so
-*.so.*
-*.dylib
-
-# Executables
-*.exe
-*.out
-*.app
-*.i*86
-*.x86_64
-*.hex
-
-config.lua
+.DS_Store
