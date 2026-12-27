@@ -1,0 +1,436 @@
+# Current & temperature monitor — NodeMCU Amica R2 (ESP8266, ESP-12E)
+#
+# ESPHome firmware for the "Current & Temp Logger v2" board. It replaces the
+# original NodeMCU Lua firmware; pins, display and LED behaviour are the same.
+#
+# Wiring (matches the "Current & Temp Logger v2" sub board):
+#   A0          SCT-013-000 clamp (100 A : 50 mA, 2000 turns) across the board's
+#               burden resistor, biased to mid-rail
+#   D1 / GPIO5  HT16K33 SDA
+#   D2 / GPIO4  HT16K33 SCL
+#   D3 / GPIO0  WS2812 strip, 8 pixels
+#   D4 / GPIO2  DS18B20 data
+
+substitutions:
+  name: energy-monitor
+  friendly_name: Energy Monitor
+  mains_voltage: "230.0" # V, default of the "Mains voltage" setting; there is no voltage measurement
+  max_current: "30.0" # A, full scale of the LED bar
+
+  # --- Current measurement -------------------------------------------------
+  # amps = rms(ADC counts, DC removed) * ct_turns / burden_ohms * adc_full_scale_volts / 1024
+  ct_turns: "2000.0" # SCT-013-000
+  # The original firmware used 2000 / 65 as its calibration constant, so the
+  # board's burden resistor is taken as 65 ohm. Check the part on the board.
+  burden_ohms: "65.0"
+  # Voltage at the A0 pin that reads as 1024. NodeMCU's on-board divider is
+  # nominally 3.2 V; this board idles at 522 counts, which is 3.24 V full scale
+  # if the bias sits at half of 3.3 V.
+  adc_full_scale_volts: "3.24"
+  # 1600 samples 250 us apart = 400 ms = 20 whole cycles at 50 Hz (24 at 60 Hz)
+  sample_count: "1600"
+  sample_period_us: "250"
+  sample_interval: 10s
+  # The bias holds the idle input near mid-scale. An average outside this
+  # window means the clamp circuit is unplugged or broken.
+  adc_bias_min: "350.0"
+  adc_bias_max: "650.0"
+  # Default of the "Noise floor" setting: what the input reads with no load
+  # Measured on this board with the clamp unplugged: 0.02 to 0.05 A
+  noise_floor: "0.06"
+
+  led_brightness: 4%
+  display_intensity: "3"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100
+    then:
+      - lambda: id(segment).set_intensity((uint8_t) id(display_brightness).state);
+      - if:
+          condition:
+            light.is_on: led_bar
+          then:
+            - light.turn_on:
+                id: led_bar
+                brightness: ${led_brightness}
+                effect: Power bar
+
+esp8266:
+  board: nodemcuv2
+  # The Lua kept its on/off and display flags in a file (conf.conf), so they
+  # survived power cuts; this does the same for the switches below.
+  restore_from_flash: true
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  # Both networks are tried (strongest visible one first). If neither can be
+  # joined within ap_timeout, the fallback AP below is started.
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+    - ssid: !secret wifi_ssid_2
+      password: !secret wifi_password_2
+  on_connect:
+    - globals.set:
+        id: wifi_seen
+        value: "true"
+  # If the configured network is unreachable, the device opens this AP so it can be reconfigured
+  ap:
+    ssid: ${friendly_name} Fallback
+    password: !secret fallback_ap_password
+    ap_timeout: 1min
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+debug:
+
+globals:
+  - id: wifi_seen
+    type: bool
+    initial_value: "false"
+  - id: last_sample_ms
+    type: uint32_t
+    initial_value: "0"
+
+i2c:
+  sda: GPIO5
+  scl: GPIO4
+  frequency: 100kHz
+
+one_wire:
+  - platform: gpio
+    pin: GPIO2
+
+sensor:
+  - platform: template
+    id: current
+    name: Current
+    update_interval: ${sample_interval}
+    unit_of_measurement: A
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    lambda: |-
+      // RMS over a whole number of mains cycles, with the DC level removed exactly
+      uint32_t sum = 0, sum_sq = 0;
+      const uint32_t start = micros();
+      for (uint32_t n = 0; n < ${sample_count}; n++) {
+        while (micros() - start < n * ${sample_period_us}) {
+        }
+        const uint32_t sample = analogRead(A0);
+        sum += sample;
+        sum_sq += sample * sample;
+      }
+      const uint32_t window_us = micros() - start;
+      const float bias = (float) sum / ${sample_count};
+      const float rms_counts = sqrtf(std::max(0.0f, (float) sum_sq / ${sample_count} - bias * bias));
+      const bool fault = bias < ${adc_bias_min} || bias > ${adc_bias_max};
+      ESP_LOGD("clamp", "window %u us, bias %.1f counts, rms %.2f counts", window_us, bias, rms_counts);
+      id(adc_bias).publish_state(bias);
+      id(clamp_fault).publish_state(fault);
+      if (fault) {
+        id(raw_current).publish_state(NAN);
+        return NAN;  // no reading rather than a made-up one
+      }
+      const float amps_per_count = ${ct_turns} / ${burden_ohms} * ${adc_full_scale_volts} / 1024.0f;
+      const float raw = rms_counts * amps_per_count * id(cal_trim).state;
+      id(raw_current).publish_state(raw);
+      // Noise adds to the signal in quadrature, so it is removed the same way;
+      // what is left below the noise floor itself is reported as zero.
+      const float noise = id(noise_floor).state;
+      const float amps = sqrtf(std::max(0.0f, raw * raw - noise * noise));
+      return amps < noise ? 0.0f : amps;
+    on_value:
+      - globals.set:
+          id: last_sample_ms
+          value: millis()
+
+  # Apparent power (Irms * fixed voltage): no power factor, see README
+  - platform: copy
+    id: power
+    name: Power
+    source_id: current
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - lambda: |-
+          return std::floor(x * id(mains_voltage).state);
+
+  # Power as counted for energy: nothing while the clamp is faulty
+  - platform: copy
+    id: power_metered
+    internal: true
+    source_id: power
+    filters:
+      - lambda: |-
+          return std::isnan(x) ? 0.0f : x;
+
+  # For the Home Assistant Energy dashboard. Restarts from 0 on reboot, which
+  # total_increasing handles.
+  - platform: integration
+    name: Energy
+    sensor: power_metered
+    time_unit: h
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    filters:
+      - multiply: 0.001
+
+  - platform: dallas_temp
+    id: temperature
+    name: Temperature
+    update_interval: ${sample_interval}
+
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: 60s
+
+  - platform: uptime
+    name: Uptime
+
+  # Current before the noise floor is removed. With no load on the clamp, this
+  # is the value to put in "Noise floor".
+  - platform: template
+    id: raw_current
+    name: Clamp raw current
+    icon: mdi:sine-wave
+    unit_of_measurement: A
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    update_interval: never
+
+  # Average raw level of the clamp input, for checking the bias and the fault window
+  - platform: template
+    id: adc_bias
+    name: Clamp input bias
+    icon: mdi:sine-wave
+    unit_of_measurement: counts
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: debug
+    free:
+      name: Free memory
+
+light:
+  - platform: neopixelbus
+    id: led_bar
+    name: LED bar
+    type: GRB
+    variant: WS2812
+    method:
+      type: bit_bang # only method available on GPIO0
+    pin: GPIO0
+    num_leds: 8
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - light.turn_on:
+          id: led_bar
+          effect: Power bar
+    gamma_correct: 1.0 # the Lua scaled colours linearly
+    default_transition_length: 0s
+    effects:
+      - addressable_lambda:
+          name: Power bar
+          update_interval: 50ms
+          lambda: |-
+            // Same layout as the Lua: pixels 0-1 are the sample indicator,
+            // pixels 2-7 the power bar (blue -> red).
+            static const Color GREEN(22, 254, 1);
+            static const Color YELLOW(184, 254, 1);
+            static const Color PALETTE[6] = {
+                Color(2, 204, 253), Color(2, 253, 141), GREEN,
+                YELLOW, Color(255, 163, 0), Color(255, 0, 0),
+            };
+            // Until Wi-Fi is up for the first time: whole strip yellow
+            if (!id(wifi_seen)) {
+              it.all() = YELLOW;
+              return;
+            }
+            const float full_scale = ${max_current} * id(mains_voltage).state;
+            const float p = id(power).state;
+            int lit = 0;
+            if (!std::isnan(p))
+              lit = std::min(6, std::max(0, (int) std::ceil(p / full_scale * 6.0f)));
+            it.all() = Color::BLACK;
+            // 200 ms green blink on each new sample
+            if (id(last_sample_ms) != 0 && millis() - id(last_sample_ms) < 200) {
+              it[0] = GREEN;
+              it[1] = GREEN;
+            }
+            for (int i = 0; i < lit; i++)
+              it[2 + i] = PALETTE[i];
+
+display:
+  - platform: ht16k33_char
+    id: segment
+    device: ADAFRUIT_7_SEG_.56IN
+    address: 0x70
+    intensity: ${display_intensity}
+    update_interval: 1s
+    lambda: |-
+      // 0 Temperature, 1 Power, 2 Clock, 3 Custom value (order of the select's options)
+      const size_t mode = id(display_mode).active_index().value_or(0);
+      if (mode == 2) {
+        const auto now = id(ha_time).now();
+        if (now.is_valid()) {
+          it.clock_display(0, true, false, now);
+        } else {
+          it.print("--:--");
+        }
+        return;
+      }
+      const float value = mode == 0 ? id(temperature).state : mode == 1 ? id(power).state : id(display_value).state;
+      if (std::isnan(value)) {
+        it.print("----");
+      } else if (mode == 1 || value >= 1000.0f || value <= -100.0f) {
+        it.printf("%4.0f", value);
+      } else {
+        it.printf("%5.1f", value);
+      }
+
+switch:
+  - platform: template
+    id: display_on
+    name: Display
+    icon: mdi:numeric
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: id(segment).display_power(true);
+    turn_off_action:
+      - lambda: id(segment).display_power(false);
+
+select:
+  - platform: template
+    id: display_mode
+    name: Display mode
+    icon: mdi:swap-horizontal
+    optimistic: true
+    restore_value: true
+    options:
+      - Temperature
+      - Power
+      - Clock
+      - Custom value
+    initial_option: Temperature
+
+number:
+  # Multiplies the measured current. After a test with a known load, set it to
+  # (real current / reported current) * the present value.
+  - platform: template
+    id: cal_trim
+    name: Calibration trim
+    icon: mdi:tune
+    entity_category: config
+    mode: box
+    min_value: 0.5
+    max_value: 2
+    step: 0.001
+    initial_value: 1
+    optimistic: true
+    restore_value: true
+
+  - platform: template
+    id: noise_floor
+    name: Noise floor
+    icon: mdi:tune
+    entity_category: config
+    mode: box
+    unit_of_measurement: A
+    min_value: 0
+    max_value: 5
+    step: 0.001
+    initial_value: ${noise_floor}
+    optimistic: true
+    restore_value: true
+
+  - platform: template
+    id: mains_voltage
+    name: Mains voltage
+    icon: mdi:sine-wave
+    entity_category: config
+    mode: box
+    unit_of_measurement: V
+    min_value: 100
+    max_value: 260
+    step: 0.5
+    initial_value: ${mains_voltage}
+    optimistic: true
+    restore_value: true
+
+  - platform: template
+    id: display_brightness
+    name: Display brightness
+    icon: mdi:brightness-6
+    mode: slider
+    min_value: 0
+    max_value: 15
+    step: 1
+    initial_value: ${display_intensity}
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: id(segment).set_intensity((uint8_t) x);
+
+  # Shown when Display mode is "Custom value"; set it from an automation
+  - platform: template
+    id: display_value
+    name: Display value
+    icon: mdi:numeric
+    mode: box
+    min_value: -999
+    max_value: 9999
+    step: 0.1
+    initial_value: 0
+    optimistic: true
+
+binary_sensor:
+  - platform: status
+    name: Status
+
+  - platform: template
+    id: clamp_fault
+    name: Clamp fault
+    device_class: problem
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: IP address
+    ssid:
+      name: WiFi network
+
+  - platform: version
+    name: Firmware version
+    hide_timestamp: true
+
+  - platform: debug
+    reset_reason:
+      name: Last restart reason
+
+button:
+  - platform: restart
+    name: Restart
